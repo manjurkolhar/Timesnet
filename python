@@ -1,1 +1,713 @@
-main Python script for the proposed main idea
+# ============================================================
+# ECG TimesNet Pipeline (Colab + Drive) - PTB-XL ONLY (Train/Val/Test)
+
+!pip -q install scikit-learn matplotlib tqdm scipy soundfile requests
+
+import os, re, json, math, time, random, glob
+from dataclasses import dataclass
+from typing import List, Tuple, Optional, Dict
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+import wfdb
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score, roc_curve, confusion_matrix, precision_recall_fscore_support
+
+# -----------------------------
+# 1) Repro + device
+# -----------------------------
+def seed_everything(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+seed_everything(42)
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+print("DEVICE:", DEVICE)
+print("numpy:", np.__version__, "pandas:", pd.__version__, "wfdb:", wfdb.__version__)
+
+# -----------------------------
+# 2) Mount Drive
+# -----------------------------
+from google.colab import drive
+drive.mount("/content/drive", force_remount=True)
+
+# -----------------------------
+# 3) CONFIG (EDIT PATHS ONLY)
+# -----------------------------
+@dataclass
+class Config:
+    # Dataset root (EDIT)
+    ptbxl_root: str = "/content/drive/MyDrive/ECG_DATA/ptb-xl"
+
+    # Output
+    out_dir: str = "/content/drive/MyDrive/ECG_TIMESNET_PTBXL_FINAL"
+
+    # Signal
+    target_fs: int = 500
+    seq_len: int = 5000
+    n_leads: int = 12
+
+    # Multi-label classes
+    classes: Tuple[str, ...] = ("NORM", "AFIB", "MI", "PVC", "STTC")
+
+    # Splits
+    val_size: float = 0.15
+    test_size: float = 0.15
+
+    # Train
+    batch_size: int = 32
+    epochs: int = 120
+    lr: float = 2e-4
+    weight_decay: float = 1e-2
+    dropout: float = 0.25
+    max_grad_norm: float = 1.0
+
+    # Early stopping
+    early_stop_patience: int = 10
+    early_stop_min_delta: float = 1e-4
+
+    # Imbalance handling
+    use_pos_weight: bool = True
+    pos_weight_clip: float = 12.0        # lower = smoother (try 10–15)
+    pos_weight_mode: str = "sqrt"        # "sqrt" recommended ("raw" is unstable)
+
+    # Stability upgrades
+    use_amp: bool = True
+    grad_accum_steps: int = 2            # effective batch = batch_size * grad_accum_steps
+    use_ema: bool = True
+    ema_decay: float = 0.999
+
+    # Train-time augmentation (light)
+    aug_time_shift: int = 200            # samples at 500 Hz (±0.4s)
+    aug_noise_std: float = 0.005
+    aug_lead_dropout_p: float = 0.25     # drop 1 random lead sometimes
+
+    # Metrics
+    n_boot_ci: int = 400                 # 600 is slower; 400 is ok
+    threshold: float = 0.5              # for F1/CM
+
+CFG = Config()
+os.makedirs(CFG.out_dir, exist_ok=True)
+print("OUT_DIR:", CFG.out_dir)
+
+CLASS_NAMES = list(CFG.classes)
+
+# -----------------------------
+# 4) Signal utilities
+# -----------------------------
+def resample_signal(x_tc: np.ndarray, orig_fs: int, target_fs: int) -> np.ndarray:
+    if orig_fs == target_fs:
+        return x_tc.astype(np.float32)
+    if x_tc.ndim != 2:
+        raise ValueError("Signal must be 2D (T,C)")
+    T, C = x_tc.shape
+    duration = T / orig_fs
+    new_T = int(round(duration * target_fs))
+    t_old = np.linspace(0, duration, T, endpoint=False)
+    t_new = np.linspace(0, duration, new_T, endpoint=False)
+    out = np.zeros((new_T, C), dtype=np.float32)
+    for c in range(C):
+        out[:, c] = np.interp(t_new, t_old, x_tc[:, c]).astype(np.float32)
+    return out
+
+def fix_leads(x_tc: np.ndarray, n_leads: int) -> np.ndarray:
+    T, C = x_tc.shape
+    if C == n_leads:
+        return x_tc
+    if C > n_leads:
+        return x_tc[:, :n_leads]
+    pad = np.zeros((T, n_leads - C), dtype=np.float32)
+    return np.concatenate([x_tc, pad], axis=1)
+
+def crop_or_pad(x_tc: np.ndarray, seq_len: int) -> np.ndarray:
+    T, C = x_tc.shape
+    if T == seq_len:
+        return x_tc
+    if T > seq_len:
+        start = (T - seq_len) // 2
+        return x_tc[start:start+seq_len, :]
+    pad_len = seq_len - T
+    left = pad_len // 2
+    right = pad_len - left
+    return np.concatenate([
+        np.zeros((left, C), dtype=np.float32),
+        x_tc.astype(np.float32),
+        np.zeros((right, C), dtype=np.float32)
+    ], axis=0)
+
+def zscore_per_lead(x_tc: np.ndarray, eps=1e-6) -> np.ndarray:
+    mu = x_tc.mean(axis=0, keepdims=True)
+    sd = x_tc.std(axis=0, keepdims=True)
+    return ((x_tc - mu) / (sd + eps)).astype(np.float32)
+
+def read_wfdb_record(base_no_ext: str) -> Tuple[np.ndarray, int]:
+    rec = wfdb.rdrecord(base_no_ext)
+    x = rec.p_signal.astype(np.float32)   # (T,C)
+    fs = int(rec.fs)
+    return x, fs
+
+# -----------------------------
+# 5) Label harmonization (PTB-XL scp_codes)
+# -----------------------------
+PTBXL_SCP_TO_UNIFIED = {
+    "NORM": "NORM",
+    "AFIB": "AFIB",
+    "PVC": "PVC",
+    "IMI": "MI", "AMI": "MI", "ASMI": "MI", "ALMI": "MI", "INJAS": "MI", "INJAL": "MI",
+    "STTC": "STTC", "STD_": "STTC", "STE_": "STTC"
+}
+
+def make_multihot(unified_labels: List[str], class_list: List[str]) -> np.ndarray:
+    vec = np.zeros(len(class_list), dtype=np.float32)
+    for lab in set(unified_labels):
+        if lab in class_list:
+            vec[class_list.index(lab)] = 1.0
+    return vec
+
+def parse_ptbxl_scp(scp_dict_str) -> List[str]:
+    try:
+        d = eval(scp_dict_str) if isinstance(scp_dict_str, str) else scp_dict_str
+        out = []
+        for k in d.keys():
+            if k in PTBXL_SCP_TO_UNIFIED:
+                out.append(PTBXL_SCP_TO_UNIFIED[k])
+        return out
+    except Exception:
+        return []
+
+# -----------------------------
+# 6) Dataset (with train augmentation)
+# -----------------------------
+class ECGMultiDataset(Dataset):
+    def __init__(self, X: np.ndarray, Y: np.ndarray, is_train: bool, cfg: Config):
+        self.X = X.astype(np.float32)  # (N,C,T)
+        self.Y = Y.astype(np.float32)  # (N,K)
+        self.is_train = is_train
+        self.cfg = cfg
+
+    def __len__(self):
+        return len(self.X)
+
+    def _augment(self, x_ct: np.ndarray) -> np.ndarray:
+        C, T = x_ct.shape
+
+        # time shift
+        s = int(self.cfg.aug_time_shift)
+        if s > 0:
+            shift = np.random.randint(-s, s+1)
+            if shift != 0:
+                x_ct = np.roll(x_ct, shift, axis=1)
+
+        # noise
+        if self.cfg.aug_noise_std > 0:
+            x_ct = x_ct + np.random.normal(0, self.cfg.aug_noise_std, size=x_ct.shape).astype(np.float32)
+
+        # lead dropout (drop 1 lead)
+        if np.random.rand() < self.cfg.aug_lead_dropout_p:
+            ld = np.random.randint(0, C)
+            x_ct[ld, :] = 0.0
+
+        return x_ct.astype(np.float32)
+
+    def __getitem__(self, idx):
+        x = self.X[idx]  # (C,T)
+        y = self.Y[idx]  # (K,)
+        if self.is_train:
+            x = self._augment(x.copy())
+        return torch.from_numpy(x), torch.from_numpy(y)
+
+# -----------------------------
+# 7) Load PTB-XL
+# -----------------------------
+def load_ptbxl(cfg: Config):
+    db_path = os.path.join(cfg.ptbxl_root, "ptbxl_database.csv")
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(f"Missing PTB-XL CSV: {db_path}")
+
+    df = pd.read_csv(db_path)
+    prefer_col = "filename_hr" if "filename_hr" in df.columns else "filename_lr"
+    print("PTB-XL using:", prefer_col)
+
+    X_list, Y_list = [], []
+    for _, row in tqdm(df.iterrows(), total=len(df), desc="Loading PTB-XL"):
+        rec_rel = row[prefer_col]
+        base = os.path.join(cfg.ptbxl_root, rec_rel)
+
+        labs = parse_ptbxl_scp(row.get("scp_codes", "{}"))
+        y = make_multihot(labs, list(cfg.classes))
+        if y.sum() == 0:
+            continue
+
+        try:
+            x_tc, fs = read_wfdb_record(base)
+            x_tc = resample_signal(x_tc, fs, cfg.target_fs)
+            x_tc = fix_leads(x_tc, cfg.n_leads)
+            x_tc = crop_or_pad(x_tc, cfg.seq_len)
+            x_tc = zscore_per_lead(x_tc)
+            X_list.append(x_tc.T)  # (C,T)
+            Y_list.append(y)
+        except Exception:
+            continue
+
+    X = np.stack(X_list) if len(X_list) else np.zeros((0,cfg.n_leads,cfg.seq_len), np.float32)
+    Y = np.stack(Y_list) if len(Y_list) else np.zeros((0,len(cfg.classes)), np.float32)
+    print("PTB-XL:", X.shape, Y.shape)
+    return X, Y
+
+# -----------------------------
+# 8) TimesNet (simplified stable)
+# -----------------------------
+class InceptionConv(nn.Module):
+    def __init__(self, d_model, kernel_sizes=(1,3,5,7)):
+        super().__init__()
+        self.convs = nn.ModuleList([nn.Conv1d(d_model, d_model, k, padding=k//2) for k in kernel_sizes])
+        self.proj = nn.Conv1d(d_model*len(kernel_sizes), d_model, 1)
+
+    def forward(self, x):  # (B,D,T)
+        y = torch.cat([c(x) for c in self.convs], dim=1)
+        return self.proj(y)
+
+def topk_periods(x, k=3):
+    v = x.mean(dim=2)  # (B,T)
+    fft = torch.fft.rfft(v, dim=1)
+    amp = torch.abs(fft)
+    amp[:, 0] = 0
+    idx = torch.topk(amp, k=min(k, amp.shape[1]), dim=1).indices
+    T = x.shape[1]
+    periods = []
+    for j in range(idx.shape[1]):
+        f = idx[:, j].float().mean().item()
+        p = T if f <= 0 else max(1, int(round(T / f)))
+        periods.append(p)
+    uniq = []
+    for p in periods:
+        if p not in uniq:
+            uniq.append(p)
+    return uniq[:k]
+
+class TimesBlock(nn.Module):
+    def __init__(self, d_model, top_k=3, dropout=0.2):
+        super().__init__()
+        self.top_k = top_k
+        self.incep = InceptionConv(d_model)
+        self.drop = nn.Dropout(dropout)
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x):  # (B,T,D)
+        B, T, D = x.shape
+        periods = topk_periods(x, k=self.top_k)
+        res = 0.0
+        for p in periods:
+            pad_len = (p - (T % p)) % p
+            x_pad = F.pad(x, (0,0,0,pad_len)) if pad_len > 0 else x
+            Tp = x_pad.shape[1]
+            x_rs = x_pad.view(B, Tp//p, p, D)
+
+            seg = x_rs.contiguous().view(B*(Tp//p), p, D).transpose(1,2)  # (B*seg,D,p)
+            y = self.incep(seg).transpose(1,2).contiguous().view(B, Tp//p, p, D)
+            y = y.view(B, Tp, D)[:, :T, :]
+            res = res + y
+
+        res = res / max(1, len(periods))
+        return self.norm(x + self.drop(res))
+
+class TimesNet(nn.Module):
+    def __init__(self, n_leads, seq_len, n_classes, d_model=128, n_layers=4, dropout=0.25):
+        super().__init__()
+        self.inp = nn.Linear(n_leads, d_model)
+        self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
+        self.blocks = nn.ModuleList([TimesBlock(d_model, top_k=3, dropout=dropout) for _ in range(n_layers)])
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, n_classes))
+
+    def forward(self, x_ct):  # (B,C,T)
+        x = x_ct.transpose(1,2)     # (B,T,C)
+        x = self.inp(x)             # (B,T,D)
+        x = x + self.pos[:, :x.shape[1], :]
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.drop(x.mean(dim=1))   # (B,D)
+        return self.head(x)            # (B,K)
+
+# -----------------------------
+# 9) Metrics + plotting
+# -----------------------------
+@torch.no_grad()
+def predict_proba(model, loader):
+    model.eval()
+    Yt, Yp = [], []
+    for x, y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        logits = model(x)
+        p = torch.sigmoid(logits).cpu().numpy()
+        Yp.append(p)
+        Yt.append(y.numpy())
+    return np.vstack(Yt), np.vstack(Yp)
+
+def compute_metrics(y_true, y_prob, class_names, thr=0.5):
+    aucs = {}
+    for i, c in enumerate(class_names):
+        yt = y_true[:, i]
+        yp = y_prob[:, i]
+        aucs[c] = float(roc_auc_score(yt, yp)) if len(np.unique(yt)) >= 2 else np.nan
+
+    y_pred = (y_prob >= thr).astype(int)
+
+    micro_p, micro_r, micro_f1, _ = precision_recall_fscore_support(
+        y_true.reshape(-1), y_pred.reshape(-1), average="binary", zero_division=0
+    )
+
+    per_class = {}
+    for i, c in enumerate(class_names):
+        p, r, f1, _ = precision_recall_fscore_support(
+            y_true[:, i], y_pred[:, i], average="binary", zero_division=0
+        )
+        per_class[c] = {
+            "precision": float(p), "recall": float(r), "f1": float(f1),
+            "pos_support": int(y_true[:, i].sum())
+        }
+
+    mean_auc = float(np.nanmean(list(aucs.values())))
+    return {
+        "mean_auc": mean_auc,
+        "aucs": aucs,
+        "micro_precision": float(micro_p),
+        "micro_recall": float(micro_r),
+        "micro_f1": float(micro_f1),
+        "per_class": per_class
+    }
+
+def bootstrap_auc_ci(y_true, y_prob, n_boot=400, alpha=0.05, seed=42):
+    rng = np.random.default_rng(seed)
+    K = y_true.shape[1]
+    out = {}
+    for k in range(K):
+        yt = y_true[:, k]
+        yp = y_prob[:, k]
+        if len(np.unique(yt)) < 2:
+            out[k] = (np.nan, np.nan, np.nan)
+            continue
+        auc0 = roc_auc_score(yt, yp)
+        boots = []
+        n = len(yt)
+        for _ in range(n_boot):
+            idx = rng.integers(0, n, n)
+            yt_b = yt[idx]
+            yp_b = yp[idx]
+            if len(np.unique(yt_b)) < 2:
+                continue
+            boots.append(roc_auc_score(yt_b, yp_b))
+        if len(boots) == 0:
+            out[k] = (float(auc0), np.nan, np.nan)
+        else:
+            lo = float(np.quantile(boots, alpha/2))
+            hi = float(np.quantile(boots, 1 - alpha/2))
+            out[k] = (float(auc0), lo, hi)
+    return out
+
+def plot_loss_curves(history, out_path):
+    plt.figure()
+    plt.plot(history["train_loss"], label="train")
+    plt.plot(history["val_loss"], label="val")
+    plt.xlabel("epoch"); plt.ylabel("loss")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200)
+    plt.close()
+
+def plot_multilabel_roc(y_true, y_prob, class_names, out_path):
+    plt.figure()
+    any_plotted = False
+    for i, c in enumerate(class_names):
+        yt = y_true[:, i]
+        yp = y_prob[:, i]
+        if len(np.unique(yt)) < 2:
+            continue
+        fpr, tpr, _ = roc_curve(yt, yp)
+        auc = roc_auc_score(yt, yp)
+        plt.plot(fpr, tpr, label=f"{c} AUC={auc:.3f}")
+        any_plotted = True
+    plt.plot([0,1],[0,1], linestyle="--")
+    plt.xlabel("FPR"); plt.ylabel("TPR")
+    if any_plotted:
+        plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200)
+    plt.close()
+
+def plot_confusion_per_class(y_true, y_prob, class_names, out_dir, prefix, thr=0.5):
+    os.makedirs(out_dir, exist_ok=True)
+    y_pred = (y_prob >= thr).astype(int)
+    for i, c in enumerate(class_names):
+        cm = confusion_matrix(y_true[:, i], y_pred[:, i], labels=[0,1])
+        plt.figure()
+        plt.imshow(cm, interpolation="nearest")
+        plt.title(f"{prefix} CM - {c}")
+        plt.xticks([0,1], ["0","1"])
+        plt.yticks([0,1], ["0","1"])
+        for (r, col), v in np.ndenumerate(cm):
+            plt.text(col, r, str(v), ha="center", va="center")
+        plt.xlabel("Pred"); plt.ylabel("True")
+        plt.tight_layout()
+        plt.savefig(os.path.join(out_dir, f"{prefix}_CM_{c}.png"), dpi=200)
+        plt.close()
+
+def eval_and_save_split(name: str, model, loader, class_names, out_dir: str, cfg: Config):
+    y_true, y_prob = predict_proba(model, loader)
+    metrics = compute_metrics(y_true, y_prob, class_names, thr=cfg.threshold)
+    ci = bootstrap_auc_ci(y_true, y_prob, n_boot=cfg.n_boot_ci)
+
+    plot_multilabel_roc(y_true, y_prob, class_names, os.path.join(out_dir, f"ROC_{name}.png"))
+    plot_confusion_per_class(y_true, y_prob, class_names, os.path.join(out_dir, "CM"), name, thr=cfg.threshold)
+
+    with open(os.path.join(out_dir, f"metrics_{name}.json"), "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    rows = []
+    for i, c in enumerate(class_names):
+        auc, lo, hi = ci[i]
+        rows.append({
+            "split": name,
+            "class": c,
+            "AUC": auc,
+            "AUC_CI_low": lo,
+            "AUC_CI_high": hi,
+            "pos_support": int(y_true[:, i].sum())
+        })
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(out_dir, f"auc_ci_{name}.csv"), index=False)
+
+    print(f"\n=== {name} SUMMARY ===")
+    print("Mean AUC:", metrics["mean_auc"])
+    print("Micro F1:", metrics["micro_f1"])
+    print("Micro Precision:", metrics["micro_precision"])
+    print("Micro Recall:", metrics["micro_recall"])
+    print("AUCs:", metrics["aucs"])
+    return metrics, df
+
+# -----------------------------
+# 10) EarlyStopping + pos_weight stabilization
+# -----------------------------
+class EarlyStopping:
+    def __init__(self, patience=10, min_delta=1e-4):
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
+        self.best = None
+        self.bad_epochs = 0
+
+    def step(self, value: float) -> bool:
+        if self.best is None:
+            self.best = value
+            self.bad_epochs = 0
+            return False
+        improved = (self.best - value) > self.min_delta
+        if improved:
+            self.best = value
+            self.bad_epochs = 0
+        else:
+            self.bad_epochs += 1
+        return self.bad_epochs >= self.patience
+
+def compute_pos_weight_from_trainY(Y_train_np: np.ndarray, cfg: Config):
+    eps = 1e-6
+    pos = Y_train_np.sum(axis=0)
+    neg = Y_train_np.shape[0] - pos
+    w = (neg + eps) / (pos + eps)
+
+    w = np.clip(w, 1.0, cfg.pos_weight_clip)
+
+    if cfg.pos_weight_mode == "sqrt":
+        w = np.sqrt(w)
+    elif cfg.pos_weight_mode == "log":
+        w = np.log1p(w)
+    elif cfg.pos_weight_mode == "raw":
+        pass
+    else:  # none
+        w = np.ones_like(w)
+
+    return torch.tensor(w, dtype=torch.float32, device=DEVICE)
+
+# -----------------------------
+# 11) EMA helper
+# -----------------------------
+class EMA:
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        self.decay = float(decay)
+        self.shadow = {}
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                self.shadow[name] = p.detach().clone()
+
+    @torch.no_grad()
+    def update(self, model: nn.Module):
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                self.shadow[name].mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+
+    @torch.no_grad()
+    def apply_to(self, model: nn.Module):
+        self.backup = {}
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                self.backup[name] = p.detach().clone()
+                p.copy_(self.shadow[name])
+
+    @torch.no_grad()
+    def restore(self, model: nn.Module):
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                p.copy_(self.backup[name])
+        self.backup = {}
+
+# -----------------------------
+# 12) Training (AMP + grad accumulation + EMA eval)
+# -----------------------------
+def train_model(model, train_loader, val_loader, cfg: Config, pos_weight: Optional[torch.Tensor] = None):
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight) if pos_weight is not None else nn.BCEWithLogitsLoss()
+
+    scaler = torch.cuda.amp.GradScaler(enabled=(cfg.use_amp and DEVICE == "cuda"))
+    ema = EMA(model, decay=cfg.ema_decay) if cfg.use_ema else None
+    stopper = EarlyStopping(patience=cfg.early_stop_patience, min_delta=cfg.early_stop_min_delta)
+
+    history = {"train_loss": [], "val_loss": []}
+    best_path = os.path.join(cfg.out_dir, "best_timesnet.pt")
+    best_val = 1e18
+
+    for ep in range(1, cfg.epochs + 1):
+        model.train()
+        tr_losses = []
+        opt.zero_grad(set_to_none=True)
+
+        for step, (x, y) in enumerate(tqdm(train_loader, desc=f"Epoch {ep}/{cfg.epochs}", leave=False), start=1):
+            x = x.to(DEVICE, non_blocking=True)
+            y = y.to(DEVICE, non_blocking=True)
+
+            with torch.cuda.amp.autocast(enabled=(cfg.use_amp and DEVICE == "cuda")):
+                logits = model(x)
+                loss = criterion(logits, y) / cfg.grad_accum_steps
+
+            scaler.scale(loss).backward()
+
+            if step % cfg.grad_accum_steps == 0:
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                scaler.step(opt)
+                scaler.update()
+                opt.zero_grad(set_to_none=True)
+
+                if ema is not None:
+                    ema.update(model)
+
+            tr_losses.append(loss.item() * cfg.grad_accum_steps)
+
+        tr = float(np.mean(tr_losses)) if tr_losses else np.nan
+
+        # ----- validation (evaluate EMA weights for smoother curve)
+        model.eval()
+        if ema is not None:
+            ema.apply_to(model)
+
+        va_losses = []
+        with torch.no_grad():
+            for x, y in val_loader:
+                x = x.to(DEVICE, non_blocking=True)
+                y = y.to(DEVICE, non_blocking=True)
+                with torch.cuda.amp.autocast(enabled=(cfg.use_amp and DEVICE == "cuda")):
+                    logits = model(x)
+                    va_losses.append(criterion(logits, y).item())
+
+        va = float(np.mean(va_losses)) if va_losses else np.nan
+
+        if ema is not None:
+            ema.restore(model)
+
+        history["train_loss"].append(tr)
+        history["val_loss"].append(va)
+        print(f"Epoch {ep}: train_loss={tr:.4f} val_loss={va:.4f}")
+
+        if va < best_val:
+            best_val = va
+            torch.save({"model": model.state_dict(), "cfg": cfg.__dict__}, best_path)
+
+        if stopper.step(va):
+            print(f"Early stopping at epoch {ep} (best_val_loss={stopper.best:.4f})")
+            break
+
+    print("Saved best:", best_path)
+    return best_path, history
+
+# -----------------------------
+# 13) RUN: Load PTB-XL → Train → Eval (Train/Val/Test) → Save all
+# -----------------------------
+X_ptb, Y_ptb = load_ptbxl(CFG)
+assert len(X_ptb) > 0, "PTB-XL loader produced 0 samples. Check ptbxl_root and record paths."
+
+idx = np.arange(len(X_ptb))
+train_idx, tmp_idx = train_test_split(idx, test_size=(CFG.val_size + CFG.test_size), random_state=42, shuffle=True)
+val_rel = CFG.val_size / (CFG.val_size + CFG.test_size)
+val_idx, test_idx = train_test_split(tmp_idx, test_size=(1 - val_rel), random_state=42, shuffle=True)
+
+train_ds = ECGMultiDataset(X_ptb[train_idx], Y_ptb[train_idx], is_train=True,  cfg=CFG)
+val_ds   = ECGMultiDataset(X_ptb[val_idx],   Y_ptb[val_idx],   is_train=False, cfg=CFG)
+test_ds  = ECGMultiDataset(X_ptb[test_idx],  Y_ptb[test_idx],  is_train=False, cfg=CFG)
+
+train_loader = DataLoader(train_ds, batch_size=CFG.batch_size, shuffle=True,  num_workers=2, pin_memory=True)
+val_loader   = DataLoader(val_ds,   batch_size=CFG.batch_size, shuffle=False, num_workers=2, pin_memory=True)
+test_loader  = DataLoader(test_ds,  batch_size=CFG.batch_size, shuffle=False, num_workers=2, pin_memory=True)
+
+pos_weight = None
+if CFG.use_pos_weight:
+    pos_weight = compute_pos_weight_from_trainY(Y_ptb[train_idx], CFG)
+    print("pos_weight (stabilized):", pos_weight.detach().cpu().numpy())
+
+model = TimesNet(
+    n_leads=CFG.n_leads, seq_len=CFG.seq_len, n_classes=len(CLASS_NAMES),
+    d_model=128, n_layers=4, dropout=CFG.dropout
+).to(DEVICE)
+
+best_path, history = train_model(model, train_loader, val_loader, CFG, pos_weight=pos_weight)
+
+# load best
+ckpt = torch.load(best_path, map_location=DEVICE)
+model.load_state_dict(ckpt["model"])
+model.eval()
+
+# save curves
+plot_loss_curves(history, os.path.join(CFG.out_dir, "loss_curves.png"))
+
+# Evaluate train/val/test (complete)
+train_metrics, df_train = eval_and_save_split("PTBXL_train", model, train_loader, CLASS_NAMES, CFG.out_dir, CFG)
+val_metrics,   df_val   = eval_and_save_split("PTBXL_val",   model, val_loader,   CLASS_NAMES, CFG.out_dir, CFG)
+test_metrics,  df_test  = eval_and_save_split("PTBXL_test",  model, test_loader,  CLASS_NAMES, CFG.out_dir, CFG)
+
+df_internal_all = pd.concat([df_train, df_val, df_test], ignore_index=True)
+df_internal_all.to_csv(os.path.join(CFG.out_dir, "auc_ci_PTBXL_train_val_test.csv"), index=False)
+
+# Save one combined JSON summary
+summary = {
+    "train": train_metrics,
+    "val": val_metrics,
+    "test": test_metrics,
+    "config": CFG.__dict__
+}
+with open(os.path.join(CFG.out_dir, "summary_train_val_test.json"), "w") as f:
+    json.dump(summary, f, indent=2)
+
+print("\nDONE ✅ Outputs saved to:", CFG.out_dir)
+print("Files you should see:")
+print(" - best_timesnet.pt")
+print(" - loss_curves.png")
+print(" - ROC_PTBXL_train.png / ROC_PTBXL_val.png / ROC_PTBXL_test.png")
+print(" - CM/ (per-class confusion matrices)")
+print(" - metrics_PTBXL_*.json, auc_ci_PTBXL_*.csv, auc_ci_PTBXL_train_val_test.csv, summary_train_val_test.json")
